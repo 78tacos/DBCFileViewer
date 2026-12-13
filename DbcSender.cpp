@@ -141,9 +141,18 @@ qint8 DbcSender::sendCANMessage(QString message)
     // Parse server response according to protocol
     if (responseStr.find("OK: Cansend scheduled with task ID:") == 0) {
         // Extract task ID from response
-        size_t taskIdStart = responseStr.find("task ID:") + 9;
+        size_t markerPos = responseStr.find("task ID:");
+        size_t taskIdStart = (markerPos != std::string::npos) ? markerPos + 8 : responseStr.size();
+        while (taskIdStart < responseStr.size() && std::isspace(static_cast<unsigned char>(responseStr[taskIdStart]))) {
+            taskIdStart++;
+        }
         std::string taskId = responseStr.substr(taskIdStart);
-        taskId.erase(taskId.find_last_not_of(" \n\r\t") + 1); // trim whitespace
+        size_t lastNonWs = taskId.find_last_not_of(" \n\r\t");
+        if (lastNonWs != std::string::npos) {
+            taskId.erase(lastNonWs + 1);
+        } else {
+            taskId.clear();
+        }
         
         // Store the task ID for later use
         lastTaskId = QString::fromStdString(taskId);
@@ -310,9 +319,18 @@ qint8 DbcSender::sendOneShotMessage(QString message, int delayMs)
     // Expected: "OK: SEND_TASK scheduled with task ID: task_5"
     if (responseStr.find("OK: SEND_TASK scheduled with task ID:") == 0) {
         // Extract task ID from response
-        size_t taskIdStart = responseStr.find("task ID:") + 9;
+        size_t markerPos = responseStr.find("task ID:");
+        size_t taskIdStart = (markerPos != std::string::npos) ? markerPos + 8 : responseStr.size();
+        while (taskIdStart < responseStr.size() && std::isspace(static_cast<unsigned char>(responseStr[taskIdStart]))) {
+            taskIdStart++;
+        }
         std::string taskId = responseStr.substr(taskIdStart);
-        taskId.erase(taskId.find_last_not_of(" \n\r\t") + 1); // trim whitespace
+        size_t lastNonWs = taskId.find_last_not_of(" \n\r\t");
+        if (lastNonWs != std::string::npos) {
+            taskId.erase(lastNonWs + 1);
+        } else {
+            taskId.clear();
+        }
         
         // Store the task ID for later use
         lastTaskId = QString::fromStdString(taskId);

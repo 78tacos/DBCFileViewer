@@ -409,15 +409,26 @@ QString DbcParser::generatedCanFrame() const
 
 QString DbcParser::buildCanFrame()
 {
+    if (selectedMessageIndex < 0 || selectedMessageIndex >= static_cast<int>(messages.size())) {
+        return QString();
+    }
     const auto& msg = messages[selectedMessageIndex];
+    int safeLength = std::clamp(msg.length, 0, 64);
     
     // Create a buffer of zeros for the CAN frame data
-    std::vector<uint8_t> frameData(msg.length, 0);
+    std::vector<uint8_t> frameData(static_cast<size_t>(safeLength), 0);
     
     // For each signal, pack its value into the frame
     for (const auto& sig : msg.signalList) {
+        if (sig.length <= 0 || sig.length > 64) {
+            continue;
+        }
+        double factor = (sig.factor == 0.0 || !std::isfinite(sig.factor)) ? 1.0 : sig.factor;
         // Convert the physical value to raw value
-        double rawValue = (sig.value - sig.offset) / sig.factor;
+        double rawValue = (sig.value - sig.offset) / factor;
+        if (!std::isfinite(rawValue)) {
+            rawValue = 0.0;
+        }
         
         // Clamp to min/max if defined
         if (sig.min != sig.max) {
@@ -425,10 +436,10 @@ QString DbcParser::buildCanFrame()
         }
         
         // Round to integer
-        uint64_t intValue = static_cast<uint64_t>(std::round(rawValue));
+        uint64_t intValue = static_cast<uint64_t>(static_cast<int64_t>(std::llround(rawValue)));
         
-        // Apply bit mask based on signal length
-        uint64_t mask = (1ULL << sig.length) - 1;
+        // Apply bit mask based on signal length without UB when length == 64
+        uint64_t mask = (sig.length == 64) ? ~0ULL : ((1ULL << sig.length) - 1ULL);
         intValue &= mask;
         
         // Pack the value into the frame based on endianness
@@ -437,15 +448,17 @@ QString DbcParser::buildCanFrame()
         if (sig.littleEndian) {
             // Little endian (Intel format)
             for (int i = 0; i < sig.length; i++) {
-                int byteIndex = startBit / 8;
-                int bitIndex = startBit % 8;
-                
-                if (byteIndex < msg.length) {
-                    // Set or clear bit
-                    if (intValue & (1ULL << i)) {
-                        frameData[byteIndex] |= (1 << bitIndex);
-                    } else {
-                        frameData[byteIndex] &= ~(1 << bitIndex);
+                if (startBit >= 0) {
+                    int byteIndex = startBit / 8;
+                    int bitIndex = startBit % 8;
+                    
+                    if (byteIndex >= 0 && byteIndex < safeLength) {
+                        // Set or clear bit
+                        if (intValue & (1ULL << i)) {
+                            frameData[static_cast<size_t>(byteIndex)] |= static_cast<uint8_t>(1U << bitIndex);
+                        } else {
+                            frameData[static_cast<size_t>(byteIndex)] &= static_cast<uint8_t>(~(1U << bitIndex));
+                        }
                     }
                 }
                 
@@ -455,21 +468,21 @@ QString DbcParser::buildCanFrame()
             // Big endian (Motorola format)
             int msb = startBit;
             for (int i = 0; i < sig.length; i++) {
+                if (msb < 0) break;
                 int byteIndex = msb / 8;
                 int bitIndex = 7 - (msb % 8);
                 
-                if (byteIndex < msg.length) {
+                if (byteIndex >= 0 && byteIndex < safeLength) {
                     // Set or clear bit
                     if (intValue & (1ULL << (sig.length - 1 - i))) {
-                        frameData[byteIndex] |= (1 << bitIndex);
+                        frameData[static_cast<size_t>(byteIndex)] |= static_cast<uint8_t>(1U << bitIndex);
                     } else {
-                        frameData[byteIndex] &= ~(1 << bitIndex);
+                        frameData[static_cast<size_t>(byteIndex)] &= static_cast<uint8_t>(~(1U << bitIndex));
                     }
                 }
                 
                 // Decrement for Motorola format
                 msb--;
-                if (msb < 0) break;
             }
         }
     }
