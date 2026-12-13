@@ -422,11 +422,14 @@ std::vector<std::string> discoverCanInterfaces() {
                         }
                     }
                 } else if (nameMatch) {
-                    // Final fallback: if name matches, check if it exists via ip command
-                    std::string checkCmd = "ip link show " + ifaceName + " 2>/dev/null | grep -q 'can\\|vcan'";
-                    if (system(checkCmd.c_str()) == 0) {
+                    // Valid sysfs entry starting with can/vcan without spawning a shell.
+                    bool safeName = !ifaceName.empty() && ifaceName.size() <= 15 &&
+                        std::all_of(ifaceName.begin(), ifaceName.end(), [](unsigned char ch) {
+                            return std::isalnum(ch) || ch == '_' || ch == '-';
+                        });
+                    if (safeName) {
                         isCanInterface = true;
-                        detectionMethod = "ip link";
+                        detectionMethod = "name_match";
                     }
                 }
                 
@@ -464,8 +467,45 @@ std::vector<std::string> discoverCanInterfaces() {
     return interfaces;
 }
 
+bool isValidCanId(const std::string& id) {
+    if (id.empty() || id.size() > 8) {
+        return false;
+    }
+    if (!std::all_of(id.begin(), id.end(), [](unsigned char ch) { return std::isxdigit(ch) != 0; })) {
+        return false;
+    }
+    try {
+        unsigned long val = std::stoul(id, nullptr, 16);
+        return val <= 0x1FFFFFFFUL;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool isValidCanPayload(const std::string& payload) {
+    if (payload.empty()) {
+        return true;
+    }
+    if (payload[0] == 'R' || payload[0] == 'r') {
+        if (payload.size() == 1) {
+            return true;
+        }
+        return payload.size() == 2 && payload[1] >= '0' && payload[1] <= '8';
+    }
+    if (payload.size() > 16 || (payload.size() % 2) != 0) {
+        return false;
+    }
+    return std::all_of(payload.begin(), payload.end(), [](unsigned char ch) { return std::isxdigit(ch) != 0; });
+}
+
 // Add helper function to validate CAN interface
 bool isValidCanInterface(const std::string& interface) {
+    if (interface.empty() || interface.size() > 15 ||
+        !std::all_of(interface.begin(), interface.end(), [](unsigned char ch) {
+            return std::isalnum(ch) || ch == '_' || ch == '-';
+        })) {
+        return false;
+    }
     std::lock_guard<std::mutex> lock(canInterfacesMutex);
     return std::find(availableCanInterfaces.begin(), 
                      availableCanInterfaces.end(), 
@@ -667,9 +707,13 @@ int main(int argc, char* argv[]) {
             std::string canInterface; //can0, vcan1, etc.
             std::string canIdStr; //CAN ID and data in hex
             std::vector<pid_t> clientPids;  // Track PIDs of spawned processes
-            std::unordered_map<std::string, std::shared_ptr<bool>> taskPauses;  // Paused tasks are kept but don't run
-            std::unordered_map<std::string, std::shared_ptr<bool>> taskActive;  // Active tasks get rescheduled
-            std::unordered_map<std::string, std::string> taskDetails;  // Task details for status
+            struct ClientTaskState {
+                std::mutex mutex;
+                std::unordered_map<std::string, std::shared_ptr<std::atomic<bool>>> pauses;
+                std::unordered_map<std::string, std::shared_ptr<std::atomic<bool>>> active;
+                std::unordered_map<std::string, std::string> details;
+            };
+            auto taskState = std::make_shared<ClientTaskState>();
             std::atomic<int> taskCounter{0};  // For unique task IDs
             std::unordered_map<std::string, std::function<void(const std::string& receivedMsg)>> commandMap;
 
@@ -686,17 +730,20 @@ int main(int argc, char* argv[]) {
                     }
                 }
                 clientPids.clear();
-                send(new_fd, "All processes killed.\n", 48, 0);
+                const std::string reply = "All processes killed.\n";
+                send(new_fd, reply.c_str(), reply.size(), 0);
             };
 
             commandMap["LIST_THREADS"] = [&](const std::string&) { //also called UPDATE
                 logEvent(INFO, "Received LIST_THREADS command from " + std::string(s));
-                send(new_fd, registry.toString().c_str(), registry.toString().size(), 0);
+                std::string reply = registry.toString();
+                send(new_fd, reply.c_str(), reply.size(), 0);
             };
 
             commandMap["RESTART"] = [&](const std::string&) {
                 logEvent(INFO, "Received RESTART command from " + std::string(s));
-                send(new_fd, "Server restart not implemented yet.\n", 36, 0);
+                const std::string reply = "Server restart not implemented yet.\n";
+                send(new_fd, reply.c_str(), reply.size(), 0);
             };
 
             commandMap["KILL_THREAD "] = [&](const std::string& msg) {
@@ -705,10 +752,12 @@ int main(int argc, char* argv[]) {
                     std::thread::id threadId = std::thread::id(std::stoull(threadIdStr));
                     registry.remove(threadId);
                     logEvent(INFO, "Removed thread " + threadIdStr + " as per request from " + std::string(s));
-                    send(new_fd, "Thread removed\n", 16, 0);
+                    const std::string reply = "Thread removed\n";
+                    send(new_fd, reply.c_str(), reply.size(), 0);
                 } catch (const std::exception& e) {
                     logEvent(ERROR, "Invalid thread ID in KILL_THREAD command from " + std::string(s));
-                    send(new_fd, "Invalid thread ID\n", 18, 0);
+                    const std::string reply = "Invalid thread ID\n";
+                    send(new_fd, reply.c_str(), reply.size(), 0);
                 }
             };
 
@@ -728,45 +777,56 @@ int main(int argc, char* argv[]) {
                     log_level_str = "ERROR";
                 } else {
                     logEvent(ERROR, "Invalid log level in SET_LOG_LEVEL command from " + std::string(s));
-                    send(new_fd, "Invalid log level\n", 18, 0);
+                    const std::string reply = "Invalid log level\n";
+                    send(new_fd, reply.c_str(), reply.size(), 0);
                     return;
                 }
                 logEvent(INFO, "Log level set to " + log_level_str + " as per request from " + std::string(s));
-                send(new_fd, ("Log level set to " + log_level_str + "\n").c_str(), log_level_str.size() + 16, 0);
+                std::string reply = "Log level set to " + log_level_str + "\n";
+                send(new_fd, reply.c_str(), reply.size(), 0);
             };
 
             commandMap["PAUSE "] = [&](const std::string& msg) {
                 std::string taskId = trim(msg.substr(6));
-                if (taskPauses.count(taskId)) {
-                    *taskPauses[taskId] = true;
-                    send(new_fd, ("Paused " + taskId + "\n").c_str(), ("Paused " + taskId + "\n").size(), 0);
+                std::lock_guard<std::mutex> lock(taskState->mutex);
+                if (taskState->pauses.count(taskId)) {
+                    taskState->pauses[taskId]->store(true);
+                    std::string reply = "Paused " + taskId + "\n";
+                    send(new_fd, reply.c_str(), reply.size(), 0);
                 } else {
-                    send(new_fd, "Task not found\n", 15, 0);
+                    const std::string reply = "Task not found\n";
+                    send(new_fd, reply.c_str(), reply.size(), 0);
                 }
             };
 
             commandMap["RESUME "] = [&](const std::string& msg) {
                 std::string taskId = trim(msg.substr(7));
-                if (taskPauses.count(taskId)) {
-                    *taskPauses[taskId] = false;
-                    send(new_fd, ("Resumed " + taskId + "\n").c_str(), ("Resumed " + taskId + "\n").size(), 0);
+                std::lock_guard<std::mutex> lock(taskState->mutex);
+                if (taskState->pauses.count(taskId)) {
+                    taskState->pauses[taskId]->store(false);
+                    std::string reply = "Resumed " + taskId + "\n";
+                    send(new_fd, reply.c_str(), reply.size(), 0);
                 } else {
-                    send(new_fd, "Task not found\n", 15, 0);
+                    const std::string reply = "Task not found\n";
+                    send(new_fd, reply.c_str(), reply.size(), 0);
                 }
             };
 
             commandMap["LIST_TASKS"] = [&](const std::string&) {
                 std::string response = "Active tasks:\n";
-                for (const auto& [id, detail] : taskDetails) {
+                std::lock_guard<std::mutex> lock(taskState->mutex);
+                for (const auto& [id, detail] : taskState->details) {
                     std::string status;
-                    if (!*taskActive[id]) {
-                        std::lock_guard<std::mutex> lock(globalErrorMutex);
+                    bool isActive = taskState->active[id] && taskState->active[id]->load();
+                    bool isPaused = taskState->pauses[id] && taskState->pauses[id]->load();
+                    if (!isActive) {
+                        std::lock_guard<std::mutex> errLock(globalErrorMutex);
                         if (globalTaskErrors.count(id)) {
                             status = "stopped (error)";
                         } else {
                             status = "stopped";
                         }
-                    } else if (*taskPauses[id]) {
+                    } else if (isPaused) {
                         status = "paused";
                     } else {
                         status = "running";
@@ -774,8 +834,8 @@ int main(int argc, char* argv[]) {
                     response += id + ": " + detail + " (" + status + ")\n";
                     
                     // Include error message if available
-                    if (!*taskActive[id]) {
-                        std::lock_guard<std::mutex> lock(globalErrorMutex);
+                    if (!isActive) {
+                        std::lock_guard<std::mutex> errLock(globalErrorMutex);
                         if (globalTaskErrors.count(id)) {
                             response += "  Error: " + globalTaskErrors[id] + "\n";
                         }
@@ -786,35 +846,46 @@ int main(int argc, char* argv[]) {
 
             commandMap["KILL_TASK "] = [&](const std::string& msg) {
                 std::string taskId = trim(msg.substr(10));  // "KILL_TASK " is 10 chars
-                if (taskActive.count(taskId)) {
-                    *taskActive[taskId] = false;  // Stop rescheduling
-                    taskPauses.erase(taskId);
-                    taskDetails.erase(taskId);
-                    taskActive.erase(taskId);
+                std::lock_guard<std::mutex> lock(taskState->mutex);
+                if (taskState->active.count(taskId)) {
+                    taskState->active[taskId]->store(false);  // Stop rescheduling
+                    taskState->pauses.erase(taskId);
+                    taskState->details.erase(taskId);
+                    taskState->active.erase(taskId);
                     {
-                        std::lock_guard<std::mutex> lock(globalErrorMutex);
+                        std::lock_guard<std::mutex> errLock(globalErrorMutex);
                         globalTaskErrors.erase(taskId);  // Clean up error message
                     }
                     logEvent(INFO, "Killed task " + taskId + " from " + std::string(s));
-                    send(new_fd, ("Task " + taskId + " killed\n").c_str(), ("Task " + taskId + " killed\n").size(), 0);
+                    std::string reply = "Task " + taskId + " killed\n";
+                    send(new_fd, reply.c_str(), reply.size(), 0);
                 } else {
-                    send(new_fd, "Task not found\n", 15, 0);
+                    const std::string reply = "Task not found\n";
+                    send(new_fd, reply.c_str(), reply.size(), 0);
                 }
             };
 
             commandMap["KILL_ALL_TASKS"] = [&](const std::string&) {
                 logEvent(INFO, "Received KILL_ALL_TASKS command from " + std::string(s));
-                for (auto& [id, active] : taskActive) {
-                    *active = false;  // Stop all rescheduling
-                }
-                taskPauses.clear();
-                taskDetails.clear();
-                taskActive.clear();
+                std::vector<std::string> ownedIds;
                 {
-                    std::lock_guard<std::mutex> lock(globalErrorMutex);
-                    globalTaskErrors.clear();  // Clean up all error messages
+                    std::lock_guard<std::mutex> lock(taskState->mutex);
+                    for (auto& [id, active] : taskState->active) {
+                        active->store(false);  // Stop all rescheduling
+                        ownedIds.push_back(id);
+                    }
+                    taskState->pauses.clear();
+                    taskState->details.clear();
+                    taskState->active.clear();
                 }
-                send(new_fd, "All tasks killed\n", 17, 0);
+                {
+                    std::lock_guard<std::mutex> errLock(globalErrorMutex);
+                    for (const auto& id : ownedIds) {
+                        globalTaskErrors.erase(id);
+                    }
+                }
+                const std::string reply = "All tasks killed\n";
+                send(new_fd, reply.c_str(), reply.size(), 0);
             };
 
             commandMap["LIST_CAN_INTERFACES"] = [&](const std::string&) {
@@ -838,13 +909,14 @@ int main(int argc, char* argv[]) {
                 send(new_fd, response.c_str(), response.size(), 0);
             };
 
-            auto runCansendCommand = [&](const std::string& cmd,
-                                         const std::string& taskId,
-                                         const std::shared_ptr<bool>& activeFlag) -> bool {
+            auto runCansendCommand = [](const std::string& canBusArg,
+                                        const std::string& canIdDataArg,
+                                        const std::string& taskId,
+                                        const std::shared_ptr<std::atomic<bool>>& activeFlag) -> bool {
                 pid_t pid = fork();
                 if (pid == 0) {
-                    execl("/bin/sh", "sh", "-c", cmd.c_str(), NULL);
-                    _exit(1);
+                    execlp("cansend", "cansend", canBusArg.c_str(), canIdDataArg.c_str(), static_cast<char*>(nullptr));
+                    _exit(127);
                 } else if (pid > 0) {
                     {
                         std::lock_guard<std::mutex> lock(globalPidMutex);
@@ -875,7 +947,7 @@ int main(int argc, char* argv[]) {
                     }
 
                     if (!success) {
-                        *activeFlag = false;
+                        activeFlag->store(false);
                         logEvent(ERROR, "Task " + taskId + " stopped: " + errorMsg);
                         std::lock_guard<std::mutex> lock(globalErrorMutex);
                         globalTaskErrors[taskId] = errorMsg;
@@ -885,7 +957,7 @@ int main(int argc, char* argv[]) {
                 } else {
                     std::string errorMsg = "fork() failed for task " + taskId + ": " + std::string(strerror(errno));
                     logEvent(ERROR, errorMsg);
-                    *activeFlag = false;
+                    activeFlag->store(false);
                     {
                         std::lock_guard<std::mutex> lock(globalErrorMutex);
                         globalTaskErrors[taskId] = "fork() failed: system resource limit reached";
@@ -894,18 +966,21 @@ int main(int argc, char* argv[]) {
                 }
             };
 
-            auto setupRecurringCansend = [&](const std::string& cmd, int ct, int priority, ThreadPool& pool, std::vector<pid_t>& clientPids, std::unordered_map<std::string, std::shared_ptr<bool>>& taskPauses, std::unordered_map<std::string, std::shared_ptr<bool>>& taskActive, std::unordered_map<std::string, std::string>& taskDetails, std::atomic<int>& taskCounter) -> std::string {
+            auto setupRecurringCansend = [&](const std::string& canBusArg, const std::string& canIdDataArg, int ct, int priority, ThreadPool& pool, std::atomic<int>& taskCounter) -> std::string {
                 std::string taskId = "task_" + std::to_string(taskCounter++);
-                auto pauseFlag = std::make_shared<bool>(false);
-                auto activeFlag = std::make_shared<bool>(true);
+                auto pauseFlag = std::make_shared<std::atomic<bool>>(false);
+                auto activeFlag = std::make_shared<std::atomic<bool>>(true);
+                std::string cmdDesc = "cansend " + canBusArg + " " + canIdDataArg;
                 
-                taskPauses[taskId] = pauseFlag;
-                taskActive[taskId] = activeFlag;
-                taskDetails[taskId] = cmd + " every " + std::to_string(ct) + "ms priority " + std::to_string(priority);
+                {
+                    std::lock_guard<std::mutex> lock(taskState->mutex);
+                    taskState->pauses[taskId] = pauseFlag;
+                    taskState->active[taskId] = activeFlag;
+                    taskState->details[taskId] = cmdDesc + " every " + std::to_string(ct) + "ms priority " + std::to_string(priority);
+                }
                 
                 // Capture shared_ptrs directly instead of accessing via maps
                 auto recurring = std::make_shared<std::function<void()>>();
-                std::string m = cmd; // snapshot the command
                 int interval = ct; // snapshot the interval
 
                 auto enqueueRecurring = [&pool, interval, priority, recurring]() {
@@ -921,15 +996,14 @@ int main(int argc, char* argv[]) {
                                           });
                 };
 
-                // Capture the shared_ptrs by value, not by accessing maps
-                *recurring = [recurring, m, interval, &pool, priority, &clientPids, taskId, pauseFlag, activeFlag, enqueueRecurring, &runCansendCommand]() mutable {
-                    if (!*activeFlag) return;
+                *recurring = [recurring, canBusArg, canIdDataArg, taskId, pauseFlag, activeFlag, enqueueRecurring, runCansendCommand]() mutable {
+                    if (!activeFlag->load()) return;
                     
-                    if (!*pauseFlag) {
-                        runCansendCommand(m, taskId, activeFlag);
+                    if (!pauseFlag->load()) {
+                        runCansendCommand(canBusArg, canIdDataArg, taskId, activeFlag);
                     }
                     
-                    if (*activeFlag) {
+                    if (activeFlag->load()) {
                         enqueueRecurring();
                     }
                 };
@@ -938,37 +1012,41 @@ int main(int argc, char* argv[]) {
                 return taskId;
             };
 
-            auto setupSingleShotCansend = [&](const std::string& cmd,
+            auto setupSingleShotCansend = [&](const std::string& canBusArg,
+                                              const std::string& canIdDataArg,
                                               int delayMs,
                                               int priority,
                                               ThreadPool& pool,
-                                              std::unordered_map<std::string, std::shared_ptr<bool>>& taskPauses,
-                                              std::unordered_map<std::string, std::shared_ptr<bool>>& taskActive,
-                                              std::unordered_map<std::string, std::string>& taskDetails,
                                               std::atomic<int>& taskCounter) -> std::string {
                 std::string taskId = "task_" + std::to_string(taskCounter++);
-                auto pauseFlag = std::make_shared<bool>(false);
-                auto activeFlag = std::make_shared<bool>(true);
+                auto pauseFlag = std::make_shared<std::atomic<bool>>(false);
+                auto activeFlag = std::make_shared<std::atomic<bool>>(true);
+                std::string cmdDesc = "cansend " + canBusArg + " " + canIdDataArg;
 
-                taskPauses[taskId] = pauseFlag;
-                taskActive[taskId] = activeFlag;
-                taskDetails[taskId] = cmd + " once after " + std::to_string(delayMs) + "ms priority " + std::to_string(priority);
+                {
+                    std::lock_guard<std::mutex> lock(taskState->mutex);
+                    taskState->pauses[taskId] = pauseFlag;
+                    taskState->active[taskId] = activeFlag;
+                    taskState->details[taskId] = cmdDesc + " once after " + std::to_string(delayMs) + "ms priority " + std::to_string(priority);
+                }
 
                 auto singleShot = std::make_shared<std::function<void()>>();
                 *singleShot = [singleShot,
-                               cmd,
+                               canBusArg,
+                               canIdDataArg,
+                               cmdDesc,
                                taskId,
                                pauseFlag,
                                activeFlag,
                                priority,
                                &pool,
-                               &taskDetails,
-                               &runCansendCommand]() mutable {
-                    if (!*activeFlag) {
+                               taskState,
+                               runCansendCommand]() mutable {
+                    if (!activeFlag->load()) {
                         return;
                     }
 
-                    if (*pauseFlag) {
+                    if (pauseFlag->load()) {
                         pool.enqueue_deadline(std::chrono::steady_clock::now() + std::chrono::milliseconds(50),
                                               priority,
                                               false,
@@ -978,12 +1056,15 @@ int main(int argc, char* argv[]) {
                         return;
                     }
 
-                    bool success = runCansendCommand(cmd, taskId, activeFlag);
+                    bool success = runCansendCommand(canBusArg, canIdDataArg, taskId, activeFlag);
+                    std::lock_guard<std::mutex> lock(taskState->mutex);
                     if (success) {
-                        *activeFlag = false;
-                        taskDetails[taskId] = cmd + " once (completed)";
-                    } else {
-                        taskDetails[taskId] = cmd + " once (error)";
+                        activeFlag->store(false);
+                        if (taskState->details.count(taskId)) {
+                            taskState->details[taskId] = cmdDesc + " once (completed)";
+                        }
+                    } else if (taskState->details.count(taskId)) {
+                        taskState->details[taskId] = cmdDesc + " once (error)";
                     }
                 };
 
@@ -998,7 +1079,6 @@ int main(int argc, char* argv[]) {
             };
 
             struct CansendConfig {
-                std::string command;
                 std::string canIdData;
                 std::string canBus;
                 int intervalMs;
@@ -1028,6 +1108,16 @@ int main(int argc, char* argv[]) {
 
                 if (canId.starts_with("0x") || canId.starts_with("0X")) {
                     canId = canId.substr(2);
+                }
+
+                if (!isValidCanId(canId)) {
+                    errorMsg = "ERROR: Invalid CAN ID (expected 1-8 hex digits <= 0x1FFFFFFF)\n";
+                    return false;
+                }
+
+                if (!isValidCanPayload(canPayload)) {
+                    errorMsg = "ERROR: Invalid CAN payload (expected even hex bytes up to 8 bytes or R[0-8])\n";
+                    return false;
                 }
 
                 if (timeStr.ends_with("ms")) {
@@ -1061,7 +1151,6 @@ int main(int argc, char* argv[]) {
                 }
 
                 std::string canIdData = canId + "#" + canPayload;
-                outConfig.command = "cansend " + canBus + " " + canIdData;
                 outConfig.canIdData = canIdData;
                 outConfig.canBus = canBus;
                 outConfig.intervalMs = intervalMs;
@@ -1071,9 +1160,8 @@ int main(int argc, char* argv[]) {
 
             while (!niceShutdown) {
                 if ((numbytes = recv(new_fd, buf.data(), MAXDATASIZE - 1, 0)) == -1) {
-                    logEvent(ERROR, "recv");
-                    perror("recv");
-                    exit(1);
+                    logEvent(ERROR, "recv failed for " + std::string(s) + ": " + std::string(strerror(errno)));
+                    break;
                 } else if (numbytes == 0) {
                     logEvent(INFO, "Client disconnected: " + std::string(s));
                     break;
@@ -1103,7 +1191,7 @@ int main(int argc, char* argv[]) {
                         }
 
                         logEvent(INFO, "Parsed SEND_TASK: " + cfg.canBus + " " + cfg.canIdData + " in " + std::to_string(cfg.intervalMs) + "ms priority " + std::to_string(cfg.priority) + " from " + std::string(s));
-                        std::string taskId = setupSingleShotCansend(cfg.command, cfg.intervalMs, cfg.priority, pool, taskPauses, taskActive, taskDetails, taskCounter);
+                        std::string taskId = setupSingleShotCansend(cfg.canBus, cfg.canIdData, cfg.intervalMs, cfg.priority, pool, taskCounter);
                         std::string response = "OK: SEND_TASK scheduled with task ID: " + taskId + "\n";
                         send(new_fd, response.c_str(), response.size(), 0);
                     } else if (receivedMsg.rfind("CANSEND#", 0) == 0) {
@@ -1117,7 +1205,7 @@ int main(int argc, char* argv[]) {
                         }
 
                         logEvent(INFO, "Parsed CANSEND: " + cfg.canBus + " " + cfg.canIdData + " every " + std::to_string(cfg.intervalMs) + "ms priority " + std::to_string(cfg.priority) + " from " + std::string(s));
-                        std::string taskId = setupRecurringCansend(cfg.command, cfg.intervalMs, cfg.priority, pool, clientPids, taskPauses, taskActive, taskDetails, taskCounter);
+                        std::string taskId = setupRecurringCansend(cfg.canBus, cfg.canIdData, cfg.intervalMs, cfg.priority, pool, taskCounter);
                         std::string response = "OK: CANSEND scheduled with task ID: " + taskId + "\n";
                         send(new_fd, response.c_str(), response.size(), 0);
                     } else {
@@ -1130,25 +1218,22 @@ int main(int argc, char* argv[]) {
 
             // Clean up all tasks on disconnect
             logEvent(INFO, "Cleaning up tasks for disconnected client: " + std::string(s));
-            for (auto& [id, active] : taskActive) {
-                *active = false;  // Stop all task rescheduling
-                logEvent(DEBUG, "Stopped task " + id + " for client " + std::string(s));
+            std::vector<std::string> ownedTaskIds;
+            {
+                std::lock_guard<std::mutex> lock(taskState->mutex);
+                for (auto& [id, active] : taskState->active) {
+                    active->store(false);  // Stop all task rescheduling
+                    ownedTaskIds.push_back(id);
+                    logEvent(DEBUG, "Stopped task " + id + " for client " + std::string(s));
+                }
+                taskState->pauses.clear();
+                taskState->details.clear();
+                taskState->active.clear();
             }
-            taskPauses.clear();
-            taskDetails.clear();
-            taskActive.clear();
             {
                 std::lock_guard<std::mutex> lock(globalErrorMutex);
-                // Remove error messages for this client's tasks
-                for (auto it = globalTaskErrors.begin(); it != globalTaskErrors.end();) {
-                    if (it->first.find("task_") == 0) {
-                        // Check if this task belongs to this client by checking if it's in taskActive
-                        // Since taskActive is already cleared, we can't verify, so just log
-                        logEvent(DEBUG, "Cleaned up error for task " + it->first);
-                        it = globalTaskErrors.erase(it);
-                    } else {
-                        ++it;
-                    }
+                for (const auto& id : ownedTaskIds) {
+                    globalTaskErrors.erase(id);
                 }
             }
 

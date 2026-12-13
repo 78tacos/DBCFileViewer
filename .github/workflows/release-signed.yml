@@ -13,12 +13,6 @@ jobs:
   build-and-release:
     runs-on: ubuntu-latest
 
-    # Add job-level env vars that map secrets -> env to avoid using 'secrets' inside 'if' expressions
-    env:
-      GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
-      GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
-      GPG_KEY_ID: ${{ secrets.GPG_KEY_ID }}
-
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -35,10 +29,13 @@ jobs:
             build-essential
       
       - name: Import GPG signing key
-        # use env in the if expression instead of secrets
-        if: ${{ env.GPG_PRIVATE_KEY != '' }}
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
         run: |
-          # use shell env variable (mapped from secret)
+          if [ -z "$GPG_PRIVATE_KEY" ]; then
+            echo "GPG_PRIVATE_KEY not configured; skipping signing."
+            exit 0
+          fi
           echo "$GPG_PRIVATE_KEY" | base64 -d | gpg --batch --import
           echo "GPG key imported successfully"
           gpg --list-secret-keys
@@ -65,9 +62,13 @@ jobs:
           ls -lh dbc-file-viewer-${VERSION}.tar.gz
       
       - name: Sign tarball with GPG
-        # use env in the if expression instead of secrets
-        if: ${{ env.GPG_PRIVATE_KEY != '' }}
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
+          if [ -z "$GPG_PRIVATE_KEY" ]; then
+            exit 0
+          fi
           VERSION=${GITHUB_REF#refs/tags/v}
           TARBALL="dbc-file-viewer-${VERSION}.tar.gz"
           
@@ -99,9 +100,13 @@ jobs:
           cat SHA256SUMS.txt
       
       - name: Sign checksums file
-        # use env in the if expression instead of secrets
-        if: ${{ env.GPG_PRIVATE_KEY != '' }}
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
+          if [ -z "$GPG_PRIVATE_KEY" ]; then
+            exit 0
+          fi
           echo "$GPG_PASSPHRASE" | gpg --batch --yes \
             --passphrase-fd 0 \
             --pinentry-mode loopback \

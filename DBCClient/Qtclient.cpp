@@ -25,6 +25,10 @@ public:
     }
 
     Q_INVOKABLE bool connectToServer(const QString& ip, int port) {
+        if (port < 1 || port > 65535) {
+            std::cerr << "Invalid port: " << port << "\n";
+            return false;
+        }
         if (m_socket && m_socket->state() == QTcpSocket::ConnectedState) {
             return true; // Already connected
         }
@@ -32,7 +36,11 @@ public:
         m_socket.reset(new QTcpSocket(this));
 
         QHostAddress address(ip);
-        m_socket->connectToHost(address, static_cast<quint16>(port));
+        if (address.isNull()) {
+            m_socket->connectToHost(ip, static_cast<quint16>(port));
+        } else {
+            m_socket->connectToHost(address, static_cast<quint16>(port));
+        }
 
         // Set up connection timeout
         QTimer connectTimer;
@@ -40,24 +48,35 @@ public:
         connectTimer.start(5000); // 5 second timeout
 
         bool connected = false;
+        QEventLoop loop;
 
-        connect(m_socket.get(), &QTcpSocket::connected, [&]() {
+        QMetaObject::Connection connConnected = connect(m_socket.get(), &QTcpSocket::connected, &loop, [&]() {
             connected = true;
             connectTimer.stop();
             m_connected = true;
-            std::cout << "Connected to " << address.toString().toStdString() << "\n";
+            std::cout << "Connected to " << ip.toStdString() << ":" << port << "\n";
             emit connectionStatusChanged();
+            loop.quit();
         });
 
-        connect(&connectTimer, &QTimer::timeout, [&]() {
-            m_socket->abort();
+        QMetaObject::Connection connTimeout = connect(&connectTimer, &QTimer::timeout, &loop, [&]() {
+            if (m_socket) {
+                m_socket->abort();
+            }
+            loop.quit();
         });
 
-        // Wait for connection or timeout
-        QEventLoop loop;
-        connect(m_socket.get(), &QTcpSocket::connected, &loop, &QEventLoop::quit);
-        connect(&connectTimer, &QTimer::timeout, &loop, &QEventLoop::quit);
+        QMetaObject::Connection connError = connect(m_socket.get(), &QTcpSocket::errorOccurred, &loop, [&]() {
+            connectTimer.stop();
+            loop.quit();
+        });
+
+        // Wait for connection, error, or timeout
         loop.exec();
+
+        QObject::disconnect(connConnected);
+        QObject::disconnect(connTimeout);
+        QObject::disconnect(connError);
 
         if (!connected) {
             std::cerr << "Failed to connect to " << ip.toStdString() << ":" << port << "\n";
